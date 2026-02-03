@@ -83,7 +83,12 @@
 #include "zutil.h"
 #include "inftrees.h"
 #include "inflate.h"
+
+#if defined(INFLATE_CHUNK_SIMD_NEON) || defined(INFLATE_CHUNK_SIMD_SVE)
+#include "inffast_chunk.h"
+#else
 #include "inffast.h"
+#endif
 
 #ifdef MAKEFIXED
 #  ifndef BUILDFIXED
@@ -93,7 +98,10 @@
 
 /* function prototypes */
 local int inflateStateCheck OF((z_streamp strm));
+#ifndef DEFINE_FIXEDTABLE
+#define DEFINE_FIXEDTABLE
 local void fixedtables OF((struct inflate_state FAR *state));
+#endif
 local int updatewindow OF((z_streamp strm, const unsigned char FAR *end,
                            unsigned copy));
 #ifdef BUILDFIXED
@@ -138,6 +146,7 @@ z_streamp strm;
     state->lencode = state->distcode = state->next = state->codes;
     state->sane = 1;
     state->back = -1;
+    state->fast_table.static_codes_loaded = 0;
     Tracev((stderr, "inflate: reset\n"));
     return Z_OK;
 }
@@ -406,10 +415,18 @@ unsigned copy;
 
     /* if it hasn't been done already, allocate space for the window */
     if (state->window == Z_NULL) {
+#if defined(INFLATE_CHUNK_SIMD_NEON) || defined(INFLATE_CHUNK_SIMD_SVE)
+	unsigned wsize = 1U << state->wbits;
+	state->window = (unsigned char FAR *)
+			ZALLOC(strm, wsize + CHUNKCOPY_CHUNK_SIZE,
+				sizeof(unsigned char));
+	if (state->window == Z_NULL) return 1;
+#else
         state->window = (unsigned char FAR *)
                         ZALLOC(strm, 1U << state->wbits,
                                sizeof(unsigned char));
         if (state->window == Z_NULL) return 1;
+#endif /* INFLATE_CHUNK_SIMD_NEON || INFLATE_CHUNK_SIMD_SVE */
     }
 
     /* if window not in use yet, initialize */
@@ -538,6 +555,8 @@ unsigned copy;
         bits -= bits & 7; \
     } while (0)
 
+#include "inflate_fast_huff.h"
+
 /*
    inflate() uses a state machine to process as much input data and generate as
    much output data as possible before returning.  The state machine is
@@ -629,7 +648,7 @@ int flush;
     unsigned char FAR *put;     /* next output */
     unsigned have, left;        /* available input and output */
     unsigned long hold;         /* bit buffer */
-    unsigned bits;              /* bits in bit buffer */
+    Byte bits;                  /* bits in bit buffer */
     unsigned in, out;           /* save starting available input and output */
     unsigned copy;              /* number of stored or match bytes to copy */
     unsigned char FAR *from;    /* where to copy match bytes from */
@@ -648,6 +667,7 @@ int flush;
         return Z_STREAM_ERROR;
 
     state = (struct inflate_state FAR *)strm->state;
+    fast_huff_table *d = &(state->fast_table);
     if (state->mode == TYPE) state->mode = TYPEDO;      /* skip check */
     LOAD();
     in = have;
@@ -875,7 +895,7 @@ int flush;
                 state->mode = STORED;
                 break;
             case 1:                             /* fixed block */
-                fixedtables(state);
+                create_static_table(state, have, left);
                 Tracev((stderr, "inflate:     fixed codes block%s\n",
                         state->last ? " (last)" : ""));
                 state->mode = LEN_;             /* decode codes */
@@ -957,12 +977,7 @@ int flush;
             }
             while (state->have < 19)
                 state->lens[order[state->have++]] = 0;
-            state->next = state->codes;
-            state->lencode = (const code FAR *)(state->next);
-            state->lenbits = 7;
-            ret = inflate_table(CODES, state->lens, 19, &(state->next),
-                                &(state->lenbits), state->work);
-            if (ret) {
+            if (build_code_len_set(state, have, left)) {
                 strm->msg = (char *)"invalid code lengths set";
                 state->mode = BAD;
                 break;
@@ -973,19 +988,30 @@ int flush;
                 /* fallthrough */
         case CODELENS:
             while (state->have < state->nlen + state->ndist) {
-                for (;;) {
-                    here = state->lencode[BITS(state->lenbits)];
-                    if ((unsigned)(here.bits) <= bits) break;
-                    PULLBYTE();
+                int val;
+                Byte cur_bit;
+                if (IS_INIT_FAST_TABLE(state)) {
+                    NEEDBITS(DEFLATE_MAX_PRE_CODEWORD_LEN);
+                    uInt entry = d->u.l.precode_decode_table[BITS(DEFLATE_MAX_PRE_CODEWORD_LEN)];
+                    val = entry >> 16;
+                    cur_bit = (Byte)entry;
+                } else {
+                    for (;;) {
+                        here = state->lencode[BITS(state->lenbits)];
+                        if ((unsigned)(here.bits) <= bits) break;
+                        PULLBYTE();
+                    }
+                    val = here.val;
+                    cur_bit = here.bits;
                 }
-                if (here.val < 16) {
-                    DROPBITS(here.bits);
-                    state->lens[state->have++] = here.val;
+                if (val < 16) {
+                    DROPBITS(cur_bit);
+                    state->lens[state->have++] = (Byte)val;
                 }
                 else {
-                    if (here.val == 16) {
-                        NEEDBITS(here.bits + 2);
-                        DROPBITS(here.bits);
+                    if (val == 16) {
+                        NEEDBITS(cur_bit + 2);
+                        DROPBITS(cur_bit);
                         if (state->have == 0) {
                             strm->msg = (char *)"invalid bit length repeat";
                             state->mode = BAD;
@@ -995,16 +1021,16 @@ int flush;
                         copy = 3 + BITS(2);
                         DROPBITS(2);
                     }
-                    else if (here.val == 17) {
-                        NEEDBITS(here.bits + 3);
-                        DROPBITS(here.bits);
+                    else if (val == 17) {
+                        NEEDBITS(cur_bit + 3);
+                        DROPBITS(cur_bit);
                         len = 0;
                         copy = 3 + BITS(3);
                         DROPBITS(3);
                     }
                     else {
-                        NEEDBITS(here.bits + 7);
-                        DROPBITS(here.bits);
+                        NEEDBITS(cur_bit + 7);
+                        DROPBITS(cur_bit);
                         len = 0;
                         copy = 11 + BITS(7);
                         DROPBITS(7);
@@ -1032,22 +1058,7 @@ int flush;
             /* build code tables -- note: do not change the lenbits or distbits
                values here (9 and 6) without reading the comments in inftrees.h
                concerning the ENOUGH constants, which depend on those values */
-            state->next = state->codes;
-            state->lencode = (const code FAR *)(state->next);
-            state->lenbits = 9;
-            ret = inflate_table(LENS, state->lens, state->nlen, &(state->next),
-                                &(state->lenbits), state->work);
-            if (ret) {
-                strm->msg = (char *)"invalid literal/lengths set";
-                state->mode = BAD;
-                break;
-            }
-            state->distcode = (const code FAR *)(state->next);
-            state->distbits = 6;
-            ret = inflate_table(DISTS, state->lens + state->nlen, state->ndist,
-                            &(state->next), &(state->distbits), state->work);
-            if (ret) {
-                strm->msg = (char *)"invalid distances set";
+            if (build_huffman_table(state)) {
                 state->mode = BAD;
                 break;
             }
@@ -1059,12 +1070,68 @@ int flush;
             state->mode = LEN;
                 /* fallthrough */
         case LEN:
-            if (have >= 6 && left >= 258) {
+            if (is_safe_area(have, left, IS_INIT_FAST_TABLE(state))) {
                 RESTORE();
-                inflate_fast(strm, out);
+                if (IS_INIT_FAST_TABLE(state)) {
+                    fast_huff_inflate_fast(strm, out);
+                } else {
+#if defined(INFLATE_CHUNK_SIMD_NEON) || defined(INFLATE_CHUNK_SIMD_SVE)
+                    inflate_fast_chunk(strm, out);
+#else
+                    inflate_fast(strm, out);
+#endif
+                }
                 LOAD();
                 if (state->mode == TYPE)
                     state->back = -1;
+                break;
+            }
+            uInt entry;
+            if (IS_INIT_FAST_TABLE(state)) {
+                if (have < 2 && ((have * 8 + bits) < d->litlen_tablebits) && state->last) {
+                    if (have != 0) PULLBYTE();
+                    entry = d->u.litlen_decode_table[BITS(bits)];
+                    if ((Byte)entry > bits) {
+                        goto inf_leave;
+                    }
+                } else {
+                    NEEDBITS(d->litlen_tablebits);
+                    entry = d->u.litlen_decode_table[BITS(d->litlen_tablebits)];
+                }
+                NEEDBITS((Byte)entry);
+                if (unlikely(entry & HUFFDEC_SUBTABLE_POINTER)) {
+                    uInt last = entry;
+                    int extra_load = (Byte)last + ((last >> 8) & 0x3F);
+                    if (((have * 8 + bits) < extra_load) && state->last) {
+                        NEEDBITS(have * 8 + bits);
+                        entry = d->u.litlen_decode_table[(last >> 16) + (BITS(extra_load) >> (Byte)last)];
+                        if ((Byte)entry > (bits - (Byte)last)) {
+                            goto inf_leave;
+                        }
+                    } else {
+                        NEEDBITS(extra_load);
+                        entry = d->u.litlen_decode_table[(last >> 16) + (BITS(extra_load) >> (Byte)last)];
+                    }
+                    NEEDBITS((Byte)entry + (Byte)last);
+                    DROPBITS((Byte)last);
+                }
+                state->length = entry >> 16;
+                if (entry & HUFFDEC_LITERAL) {
+                    DROPBITS((Byte)entry);
+                    state->mode = LIT;
+                    break;
+                }
+                if (unlikely(entry & HUFFDEC_END_OF_BLOCK)) {
+                    DROPBITS((Byte)entry);
+                    CHECK_IF_RETURN_BACK_BYTES();
+                    Tracevv((stderr, "inflate:         end of block\n"));
+
+                    state->mode = TYPE;
+                    break;
+                }
+                state->length += BITS((Byte)entry) >> (Byte)(entry >> 8);
+                DROPBITS((Byte)entry);
+                state->mode = DIST;
                 break;
             }
             state->back = 0;
@@ -1119,7 +1186,49 @@ int flush;
             state->was = state->length;
             state->mode = DIST;
                 /* fallthrough */
+            /* fallthrough */
         case DIST:
+            if (IS_INIT_FAST_TABLE(state)) {
+                if (have < 2 && ((have * 8 + bits) < OFFSET_TABLEBITS) && state->last) {
+                    if (have != 0) PULLBYTE();
+                    entry = d->offset_decode_table[BITS(OFFSET_TABLEBITS)];
+                    if ((Byte)entry > bits) {
+                        goto inf_leave;
+                    }
+                } else {
+                    NEEDBITS(OFFSET_TABLEBITS);
+                    entry = d->offset_decode_table[BITS(OFFSET_TABLEBITS)];
+                }
+                NEEDBITS((Byte)entry);
+                if (unlikely(entry & HUFFDEC_EXCEPTIONAL)) {
+                    uInt last = entry;
+                    int extra_load = (Byte)last + ((last >> 8) & 0x3F);
+                    if (((have * 8 + bits) < extra_load) && state->last) {
+                        NEEDBITS(have * 8 + bits);
+                        entry = d->offset_decode_table[(last >> 16) + (BITS(extra_load) >> (Byte)last)];
+                        if ((Byte)entry > (bits - (Byte)last)) {
+                            goto inf_leave;
+                        }
+                    } else {
+                        NEEDBITS(extra_load);
+                        entry = d->offset_decode_table[(last >> 16) + (BITS(extra_load) >> (Byte)last)];
+                    }
+                    NEEDBITS((Byte)entry + (Byte)last);
+                    DROPBITS((Byte)last);
+                }
+                state->offset = (entry >> 16) + (BITS((Byte)entry) >> (Byte)(entry >> 8));
+                DROPBITS((Byte)entry);
+#ifdef INFLATE_STRICT
+                if (state->offset > state->dmax) {
+                    strm->msg = (char *)"invalid distance too far back";
+                    state->mode = BAD;
+                    break;
+                }
+#endif
+                Tracevv((stderr, "inflate:         distance %u\n", state->offset));
+                state->mode = MATCH;
+                break;
+            }
             for (;;) {
                 here = state->distcode[BITS(state->distbits)];
                 if ((unsigned)(here.bits) <= bits) break;
@@ -1135,6 +1244,7 @@ int flush;
                 }
                 DROPBITS(last.bits);
                 state->back += last.bits;
+
             }
             DROPBITS(here.bits);
             state->back += here.bits;
@@ -1163,9 +1273,12 @@ int flush;
 #endif
             Tracevv((stderr, "inflate:         distance %u\n", state->offset));
             state->mode = MATCH;
-                /* fallthrough */
+            /* fallthrough */
         case MATCH:
-            if (left == 0) goto inf_leave;
+            if (left == 0) {
+                CHECK_IF_RETURN_BACK_BYTES();
+                goto inf_leave;
+            }
             copy = out - left;
             if (state->offset > copy) {         /* copy from window */
                 copy = state->offset - copy;
@@ -1196,6 +1309,18 @@ int flush;
                 else
                     from = state->window + (state->wnext - copy);
                 if (copy > state->length) copy = state->length;
+#if defined(INFLATE_CHUNK_SIMD_NEON) || defined(INFLATE_CHUNK_SIMD_SVE)
+                if (copy > left) copy = left;
+                put = chunkcopy_safe(put, from, copy, put + left);
+            }
+            else {                              /* copy from output */
+                copy = state->length;
+                if (copy > left) copy = left;
+                put = chunkcopy_lapped_safe(put, state->offset, copy, put + left);
+            }
+            left -= copy;
+            state->length -= copy;
+#else
             }
             else {                              /* copy from output */
                 from = put - state->offset;
@@ -1207,6 +1332,7 @@ int flush;
             do {
                 *put++ = *from++;
             } while (--copy);
+#endif
             if (state->length == 0) state->mode = LEN;
             break;
         case LIT:

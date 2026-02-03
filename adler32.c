@@ -60,6 +60,13 @@ local uLong adler32_combine_ OF((uLong adler1, uLong adler2, z_off64_t len2));
 #endif
 
 /* ========================================================================= */
+#if defined(ARM_SVE)
+#include "adler32_sve.h"
+#define REG_BITS 64
+#elif defined(ARM_DOT)
+#include "adler32_neon.h"
+#define REG_BITS 64
+#endif
 uLong ZEXPORT adler32_z(adler, buf, len)
     uLong adler;
     const Bytef *buf;
@@ -67,7 +74,15 @@ uLong ZEXPORT adler32_z(adler, buf, len)
 {
     unsigned long sum2;
     unsigned n;
-
+#if defined(ARM_SVE)
+    if (buf && len >= REG_BITS) {
+        return adler32_sve(adler, buf, len);
+    }
+#elif defined(ARM_DOT)
+    if (buf && len >= REG_BITS) {
+        return adler32_neon(adler, buf, len);
+    }
+#endif
     /* split Adler-32 into component sums */
     sum2 = (adler >> 16) & 0xffff;
     adler &= 0xffff;

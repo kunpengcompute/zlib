@@ -8,6 +8,9 @@
    subject to change. Applications should only use zlib.h.
  */
 
+#ifndef __INFLATE_H__
+#define __INFLATE_H__
+
 /* define NO_GZIP when compiling if you want to disable gzip header and
    trailer decoding by inflate().  NO_GZIP would be used to avoid linking in
    the crc code when it is not needed.  For shared libraries, gzip decoding
@@ -15,6 +18,8 @@
 #ifndef NO_GZIP
 #  define GUNZIP
 #endif
+
+#include "inflate_fast_huff_header.h"
 
 /* Possible inflate modes between inflate() calls */
 typedef enum {
@@ -123,4 +128,7 @@ struct inflate_state {
     int sane;                   /* if false, allow invalid distance too far */
     int back;                   /* bits back of last unprocessed length/lit */
     unsigned was;               /* initial length of match */
+    unsigned use_fast_huffman;  /* if true, use fast huffman decoding */
+    fast_huff_table fast_table; /* fast decoding table */
 };
+#endif

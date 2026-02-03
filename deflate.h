@@ -48,7 +48,7 @@
 #define MAX_BITS 15
 /* All codes must not exceed MAX_BITS bits */
 
-#define Buf_size 16
+#define Buf_size 64
 /* size of bit buffer in bi_buf */
 
 #define INIT_STATE    42    /* zlib header -> BUSY_STATE */
@@ -252,7 +252,7 @@ typedef struct internal_state {
     ulg bits_sent;      /* bit length of compressed data sent mod 2^32 */
 #endif
 
-    ush bi_buf;
+    ulg bi_buf;
     /* Output buffer. bits are inserted starting at the bottom (least
      * significant bits).
      */
@@ -318,10 +318,22 @@ void ZLIB_INTERNAL _tr_stored_block OF((deflate_state *s, charf *buf,
   extern const uch ZLIB_INTERNAL _dist_code[];
 #endif
 
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+# define SET_TALLY_DIST(buf, index, value) do { \
+    ush *dst = (ush *)(void *)((buf) + (index)); \
+    *dst = value; \
+    (index) += sizeof(ush); \
+} while (0)
+#else
+# define SET_TALLY_DIST(buf, index, value) do { \
+    (buf)[(index)++] = value; \
+    (buf)[(index)++] = value >> BYTE_BITS; \
+} while (0)
+#endif
+
 # define _tr_tally_lit(s, c, flush) \
   { uch cc = (c); \
-    s->sym_buf[s->sym_next++] = 0; \
-    s->sym_buf[s->sym_next++] = 0; \
+    SET_TALLY_DIST((s)->sym_buf, (s)->sym_next, 0); \
     s->sym_buf[s->sym_next++] = cc; \
     s->dyn_ltree[cc].Freq++; \
     flush = (s->sym_next == s->sym_end); \
@@ -329,8 +341,7 @@ void ZLIB_INTERNAL _tr_stored_block OF((deflate_state *s, charf *buf,
 # define _tr_tally_dist(s, distance, length, flush) \
   { uch len = (uch)(length); \
     ush dist = (ush)(distance); \
-    s->sym_buf[s->sym_next++] = dist; \
-    s->sym_buf[s->sym_next++] = dist >> 8; \
+    SET_TALLY_DIST((s)->sym_buf, (s)->sym_next, dist); \
     s->sym_buf[s->sym_next++] = len; \
     dist--; \
     s->dyn_ltree[_length_code[len]+LITERALS+1].Freq++; \
@@ -342,5 +353,11 @@ void ZLIB_INTERNAL _tr_stored_block OF((deflate_state *s, charf *buf,
 # define _tr_tally_dist(s, distance, length, flush) \
               flush = _tr_tally(s, distance, length)
 #endif
+
+/* Matches of length 3 are discarded if their distance exceeds TOO_FAR */
+#define MIN_MATCH_OPT 4
+
+#define NIL 0
+/* Tail of hash chains */
 
 #endif /* DEFLATE_H */

@@ -9,8 +9,32 @@
 #include "inffast.h"
 
 #ifdef ASMINF
-#  pragma message("Assembler code may have bugs -- use at your own risk")
+#pragma message("Assembler code may have bugs -- use at your own risk")
 #else
+
+/* function prototypes */
+local inline unsigned get_decode_dist OF((unsigned dist_base, unsigned dist_val, unsigned long *bits_buffer,
+    unsigned *bits, z_const unsigned char FAR **in));
+local inline void fill_bits OF((z_const unsigned char FAR **in, unsigned long *bits_buffer, unsigned *bits));
+
+#define BACK_MEMCOPY(len, back_dist, out, from)   \
+    do {                                          \
+        (len) -= (back_dist);                     \
+        do {                                      \
+            *(out)++ = *(from)++;                 \
+        } while (--(back_dist));                  \
+        (out) += (back_dist);                     \
+    } while (0)
+
+#define TAIL_COPY(out, from, len)     \
+    {                                 \
+        if (len) {                    \
+            *(out)++ = *(from)++;     \
+            if ((len) > 1) {          \
+                *(out)++ = *(from)++; \
+            }                         \
+        }                             \
+    }
 
 /*
    Decode literal, length, and distance codes and write out the resulting
@@ -47,6 +71,53 @@
       requires strm->avail_out >= 258 for each loop to avoid checking for
       output space.
  */
+local inline void fill_bits(in, bits_buffer, bits)
+    z_const unsigned char FAR **in;
+    unsigned long *bits_buffer;
+    unsigned *bits;
+{
+    unsigned in_byte = (unsigned long)(*(*in));
+    unsigned read_byte = in_byte << *bits;
+    *bits_buffer += read_byte;
+    (*in)++;
+    *bits += 8;
+    in_byte = (unsigned long)(*(*in));
+    read_byte = in_byte << *bits;
+    *bits_buffer += read_byte;
+    (*in)++;
+    *bits += 8;
+}
+
+local inline unsigned get_decode_dist(dist_base, dist_val, bits_buffer, bits, in)
+    unsigned dist_base;
+    unsigned dist_val;
+    unsigned long *bits_buffer;
+    unsigned *bits;
+    z_const unsigned char FAR **in;
+{
+    unsigned dist;
+    unsigned dist_extra_bits;
+    unsigned long in_byte;
+    dist = dist_val;
+    dist_extra_bits = dist_base & DIST_EXTRA_BITS_FIX_MASK;
+    if (*bits < dist_extra_bits) {
+        in_byte = (unsigned long)(*(*in));
+        *bits_buffer += in_byte << *bits;
+        (*in)++;
+        *bits += 8;
+        if (*bits < dist_extra_bits) {
+            in_byte = (unsigned long)(*(*in));
+            *bits_buffer += in_byte << *bits;
+            (*in)++;
+            *bits += 8;
+        }
+    }
+    dist += (unsigned)*bits_buffer & ((1U << dist_extra_bits) - 1);
+    *bits_buffer >>= dist_extra_bits;
+    *bits -= dist_extra_bits;
+    return dist;
+}
+
 void ZLIB_INTERNAL inflate_fast(strm, start)
 z_streamp strm;
 unsigned start;         /* inflate()'s starting value for strm->avail_out */
@@ -57,14 +128,11 @@ unsigned start;         /* inflate()'s starting value for strm->avail_out */
     unsigned char FAR *out;     /* local strm->next_out */
     unsigned char FAR *beg;     /* inflate()'s initial strm->next_out */
     unsigned char FAR *end;     /* while out < end, enough space available */
-#ifdef INFLATE_STRICT
-    unsigned dmax;              /* maximum distance from zlib header */
-#endif
     unsigned wsize;             /* window size or zero if not using window */
     unsigned whave;             /* valid bytes in the window */
     unsigned wnext;             /* window write index */
     unsigned char FAR *window;  /* allocated sliding window, if wsize != 0 */
-    unsigned long hold;         /* local strm->hold */
+    unsigned long bits_buffer;  /* bit buffer for Huffman decoding */
     unsigned bits;              /* local strm->bits */
     code const FAR *lcode;      /* local strm->lencode */
     code const FAR *dcode;      /* local strm->distcode */
@@ -73,6 +141,7 @@ unsigned start;         /* inflate()'s starting value for strm->avail_out */
     code const *here;           /* retrieved table entry */
     unsigned op;                /* code bits, operation, extra bits, or */
                                 /*  window position, window bytes to copy */
+    unsigned in_bits;           /* bits in this part of the code */
     unsigned len;               /* match length, unused bytes */
     unsigned dist;              /* match distance */
     unsigned char FAR *from;    /* where to copy match from */
@@ -84,14 +153,11 @@ unsigned start;         /* inflate()'s starting value for strm->avail_out */
     out = strm->next_out;
     beg = out - (start - strm->avail_out);
     end = out + (strm->avail_out - 257);
-#ifdef INFLATE_STRICT
-    dmax = state->dmax;
-#endif
     wsize = state->wsize;
     whave = state->whave;
     wnext = state->wnext;
     window = state->window;
-    hold = state->hold;
+    bits_buffer = state->hold;
     bits = state->bits;
     lcode = state->lencode;
     dcode = state->distcode;
@@ -102,16 +168,13 @@ unsigned start;         /* inflate()'s starting value for strm->avail_out */
        input data or output space */
     do {
         if (bits < 15) {
-            hold += (unsigned long)(*in++) << bits;
-            bits += 8;
-            hold += (unsigned long)(*in++) << bits;
-            bits += 8;
+            fill_bits(&in, &bits_buffer, &bits);
         }
-        here = lcode + (hold & lmask);
+        here = lcode + (bits_buffer & lmask);
       dolen:
-        op = (unsigned)(here->bits);
-        hold >>= op;
-        bits -= op;
+        in_bits = (unsigned)(here->bits);
+        bits_buffer >>= in_bits;
+        bits -= in_bits;
         op = (unsigned)(here->op);
         if (op == 0) {                          /* literal */
             Tracevv((stderr, here->val >= 0x20 && here->val < 0x7f ?
@@ -121,118 +184,65 @@ unsigned start;         /* inflate()'s starting value for strm->avail_out */
         }
         else if (op & 16) {                     /* length base */
             len = (unsigned)(here->val);
-            op &= 15;                           /* number of extra bits */
-            if (op) {
-                if (bits < op) {
-                    hold += (unsigned long)(*in++) << bits;
+            unsigned len_extra_bits = op & LEN_EXTRA_BITS_FIX_MASK;         /* number of extra bits */
+            if (len_extra_bits) {
+                if (bits < len_extra_bits) {
+                    bits_buffer += (unsigned long)(*in++) << bits;
                     bits += 8;
                 }
-                len += (unsigned)hold & ((1U << op) - 1);
-                hold >>= op;
-                bits -= op;
+                len += (unsigned)bits_buffer & ((1U << len_extra_bits) - 1);
+                bits_buffer >>= len_extra_bits;
+                bits -= len_extra_bits;
             }
             Tracevv((stderr, "inflate:         length %u\n", len));
             if (bits < 15) {
-                hold += (unsigned long)(*in++) << bits;
-                bits += 8;
-                hold += (unsigned long)(*in++) << bits;
-                bits += 8;
+                fill_bits(&in, &bits_buffer, &bits);
             }
-            here = dcode + (hold & dmask);
+            here = dcode + (bits_buffer & dmask);
           dodist:
-            op = (unsigned)(here->bits);
-            hold >>= op;
-            bits -= op;
+            in_bits = (unsigned)(here->bits);
+            bits_buffer >>= in_bits;
+            bits -= in_bits;
             op = (unsigned)(here->op);
             if (op & 16) {                      /* distance base */
-                dist = (unsigned)(here->val);
-                op &= 15;                       /* number of extra bits */
-                if (bits < op) {
-                    hold += (unsigned long)(*in++) << bits;
-                    bits += 8;
-                    if (bits < op) {
-                        hold += (unsigned long)(*in++) << bits;
-                        bits += 8;
-                    }
-                }
-                dist += (unsigned)hold & ((1U << op) - 1);
-#ifdef INFLATE_STRICT
-                if (dist > dmax) {
-                    strm->msg = (char *)"invalid distance too far back";
-                    state->mode = BAD;
-                    break;
-                }
-#endif
-                hold >>= op;
-                bits -= op;
+                dist = get_decode_dist(op, (unsigned)here->val, &bits_buffer, &bits, &in);
                 Tracevv((stderr, "inflate:         distance %u\n", dist));
-                op = (unsigned)(out - beg);     /* max distance in output */
-                if (dist > op) {                /* see if copy from window */
-                    op = dist - op;             /* distance back in window */
-                    if (op > whave) {
+                unsigned max_dist = (unsigned)(out - beg);     /* max distance in output */
+                if (dist > max_dist) {                         /* see if copy from window */
+                    unsigned back_dist = dist - max_dist;      /* distance back in window */
+                    if (back_dist > whave) {
                         if (state->sane) {
                             strm->msg =
                                 (char *)"invalid distance too far back";
                             state->mode = BAD;
                             break;
                         }
-#ifdef INFLATE_ALLOW_INVALID_DISTANCE_TOOFAR_ARRR
-                        if (len <= op - whave) {
-                            do {
-                                *out++ = 0;
-                            } while (--len);
-                            continue;
-                        }
-                        len -= op - whave;
-                        do {
-                            *out++ = 0;
-                        } while (--op > whave);
-                        if (op == 0) {
-                            from = out - dist;
-                            do {
-                                *out++ = *from++;
-                            } while (--len);
-                            continue;
-                        }
-#endif
                     }
                     from = window;
                     if (wnext == 0) {           /* very common case */
-                        from += wsize - op;
-                        if (op < len) {         /* some from window */
-                            len -= op;
-                            do {
-                                *out++ = *from++;
-                            } while (--op);
+                        from += wsize - back_dist;
+                        if (back_dist < len) {         /* some from window */
+                            BACK_MEMCOPY(len, back_dist, out, from);
                             from = out - dist;  /* rest from output */
                         }
                     }
-                    else if (wnext < op) {      /* wrap around window */
-                        from += wsize + wnext - op;
-                        op -= wnext;
-                        if (op < len) {         /* some from end of window */
-                            len -= op;
-                            do {
-                                *out++ = *from++;
-                            } while (--op);
+                    else if (wnext < back_dist) {      /* wrap around window */
+                        from += wsize + wnext - back_dist;
+                        back_dist -= wnext;
+                        if (back_dist < len) {         /* some from end of window */
+                            BACK_MEMCOPY(len, back_dist, out, from);
                             from = window;
                             if (wnext < len) {  /* some from start of window */
-                                op = wnext;
-                                len -= op;
-                                do {
-                                    *out++ = *from++;
-                                } while (--op);
+                                back_dist = wnext;
+                                BACK_MEMCOPY(len, back_dist, out, from);
                                 from = out - dist;      /* rest from output */
                             }
                         }
                     }
                     else {                      /* contiguous in window */
-                        from += wnext - op;
-                        if (op < len) {         /* some from window */
-                            len -= op;
-                            do {
-                                *out++ = *from++;
-                            } while (--op);
+                        from += wnext - back_dist;
+                        if (back_dist < len) {         /* some from window */
+                            BACK_MEMCOPY(len, back_dist, out, from);
                             from = out - dist;  /* rest from output */
                         }
                     }
@@ -242,11 +252,7 @@ unsigned start;         /* inflate()'s starting value for strm->avail_out */
                         *out++ = *from++;
                         len -= 3;
                     }
-                    if (len) {
-                        *out++ = *from++;
-                        if (len > 1)
-                            *out++ = *from++;
-                    }
+                    TAIL_COPY(out, from, len);
                 }
                 else {
                     from = out - dist;          /* copy direct from output */
@@ -256,15 +262,11 @@ unsigned start;         /* inflate()'s starting value for strm->avail_out */
                         *out++ = *from++;
                         len -= 3;
                     } while (len > 2);
-                    if (len) {
-                        *out++ = *from++;
-                        if (len > 1)
-                            *out++ = *from++;
-                    }
+                    TAIL_COPY(out, from, len);
                 }
             }
             else if ((op & 64) == 0) {          /* 2nd level distance code */
-                here = dcode + here->val + (hold & ((1U << op) - 1));
+                here = dcode + here->val + (bits_buffer & ((1U << op) - 1));
                 goto dodist;
             }
             else {
@@ -274,7 +276,7 @@ unsigned start;         /* inflate()'s starting value for strm->avail_out */
             }
         }
         else if ((op & 64) == 0) {              /* 2nd level length code */
-            here = lcode + here->val + (hold & ((1U << op) - 1));
+            here = lcode + here->val + (bits_buffer & ((1U << op) - 1));
             goto dolen;
         }
         else if (op & 32) {                     /* end-of-block */
@@ -293,7 +295,7 @@ unsigned start;         /* inflate()'s starting value for strm->avail_out */
     len = bits >> 3;
     in -= len;
     bits -= len << 3;
-    hold &= (1U << bits) - 1;
+    bits_buffer &= ((1U << bits) - 1);
 
     /* update state and return */
     strm->next_in = in;
@@ -301,7 +303,7 @@ unsigned start;         /* inflate()'s starting value for strm->avail_out */
     strm->avail_in = (unsigned)(in < last ? 5 + (last - in) : 5 - (in - last));
     strm->avail_out = (unsigned)(out < end ?
                                  257 + (end - out) : 257 - (out - end));
-    state->hold = hold;
+    state->hold = bits_buffer;
     state->bits = bits;
     return;
 }

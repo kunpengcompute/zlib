@@ -32,8 +32,6 @@
 
 /* @(#) $Id$ */
 
-/* #define GEN_TREES_H */
-
 #include "deflate.h"
 
 #ifdef ZLIB_DEBUG
@@ -168,59 +166,90 @@ local void gen_trees_header OF((void));
 #endif
 
 /* ===========================================================================
- * Output a short LSB first on the stream.
+ * Output a short, int or long LSB first on the stream.
  * IN assertion: there is enough room in pendingBuf.
  */
-#define put_short(s, w) { \
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+#define put_short(s, w) do { \
+    *(ush *)(void *)(&(s)->pending_buf[(s)->pending]) = w;\
+    (s)->pending += 2;\
+} while (0)
+#define put_int(s, w) do { \
+    *(uInt *)(void *)(&(s)->pending_buf[(s)->pending]) = w;\
+    (s)->pending += 4;\
+} while (0)
+#define put_long(s, w) do { \
+    *(ulg *)(void *)(&(s)->pending_buf[(s)->pending]) = w;\
+    (s)->pending += 8;\
+} while (0)
+#else
+#define put_short(s, w) do { \
     put_byte(s, (uch)((w) & 0xff)); \
     put_byte(s, (uch)((ush)(w) >> 8)); \
-}
+} while (0)
+#define put_int(s, w) do { \
+    put_short(s, (ush)((w) & 0xffff)); \
+    put_short(s, (ush)((uInt)(w) >> 16)); \
+} while (0)
+#define put_long(s, w) do { \
+    put_int(s, (uInt)((w) & 0xffffffff)); \
+    put_int(s, (uInt)((ulg)(w) >> 32)); \
+} while (0)
+#endif
+
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+#define GET_TALLY_DIST(buf, index, value) do { \
+    (value) = *((ush *)(void *)((buf) + (index))); \
+    (index) += sizeof(ush); \
+} while (0)
+#else
+#define GET_TALLY_DIST(buf, index, value) do { \
+    (value) = (buf)[(index)++] & 0xff; \
+    (value) += (unsigned)((buf)[(index)++] & 0xff) << BYTE_BITS; \
+} while (0)
+#endif
 
 /* ===========================================================================
  * Send a value on a given number of bits.
- * IN assertion: length <= 16 and value fits in length bits.
+ * IN assertion: length <= 64 and value fits in length bits.
  */
 #ifdef ZLIB_DEBUG
-local void send_bits      OF((deflate_state *s, int value, int length));
+local void send_bits      OF((deflate_state *s, ulg value, int length));
 
 local void send_bits(s, value, length)
     deflate_state *s;
-    int value;  /* value to send */
+    ulg value;  /* value to send */
     int length; /* number of bits */
 {
     Tracevv((stderr," l %2d v %4x ", length, value));
-    Assert(length > 0 && length <= 15, "invalid length");
+    Assert(length > 0 && length <= ULG_BITS, "invalid length");
     s->bits_sent += (ulg)length;
 
     /* If not enough room in bi_buf, use (valid) bits from bi_buf and
-     * (16 - bi_valid) bits from value, leaving (width - (16-bi_valid))
+     * (64 - bi_valid) bits from value, leaving (width - (64-bi_valid))
      * unused bits in value.
      */
-    if (s->bi_valid > (int)Buf_size - length) {
-        s->bi_buf |= (ush)value << s->bi_valid;
-        put_short(s, s->bi_buf);
-        s->bi_buf = (ush)value >> (Buf_size - s->bi_valid);
-        s->bi_valid += length - Buf_size;
-    } else {
-        s->bi_buf |= (ush)value << s->bi_valid;
-        s->bi_valid += length;
+    s->bi_buf |= (value << s->bi_valid);
+    s->bi_valid += length;
+    if (s->bi_valid >= Buf_size) {
+        put_long(s, s->bi_buf);
+        s->bi_valid -= Buf_size;
+        s->bi_buf = value >> (length - s->bi_valid);
     }
 }
 #else /* !ZLIB_DEBUG */
 
-#define send_bits(s, value, length) \
-{ int len = length;\
-  if (s->bi_valid > (int)Buf_size - len) {\
-    int val = (int)value;\
-    s->bi_buf |= (ush)val << s->bi_valid;\
-    put_short(s, s->bi_buf);\
-    s->bi_buf = (ush)val >> (Buf_size - s->bi_valid);\
-    s->bi_valid += len - Buf_size;\
-  } else {\
-    s->bi_buf |= (ush)(value) << s->bi_valid;\
-    s->bi_valid += len;\
-  }\
+local void send_bits(deflate_state *s, ulg value, int length)
+{
+    s->bi_buf |= (value << s->bi_valid);
+    s->bi_valid += length;
+    if (s->bi_valid >= Buf_size) {
+        put_long(s, s->bi_buf);
+        s->bi_valid -= Buf_size;
+        s->bi_buf = value >> (length - s->bi_valid);
+    }
 }
+
 #endif /* ZLIB_DEBUG */
 
 
@@ -1017,8 +1046,7 @@ int ZLIB_INTERNAL _tr_tally (s, dist, lc)
     unsigned dist;  /* distance of matched string */
     unsigned lc;    /* match length-MIN_MATCH or unmatched char (if dist==0) */
 {
-    s->sym_buf[s->sym_next++] = dist;
-    s->sym_buf[s->sym_next++] = dist >> 8;
+    SET_TALLY_DIST(s->sym_buf, s->sym_next, (ush)dist);
     s->sym_buf[s->sym_next++] = lc;
     if (dist == 0) {
         /* lc is the unmatched char */
@@ -1040,6 +1068,8 @@ int ZLIB_INTERNAL _tr_tally (s, dist, lc)
 /* ===========================================================================
  * Send the block data compressed using the given Huffman trees
  */
+#define d_val(dist) \
+   ((dist) < 256 ? _dist_code_all[dist] : _dist_code_all[256 + ((dist) >> 7)])
 local void compress_block(s, ltree, dtree)
     deflate_state *s;
     const ct_data *ltree; /* literal tree */
@@ -1048,40 +1078,35 @@ local void compress_block(s, ltree, dtree)
     unsigned dist;      /* distance of matched string */
     int lc;             /* match length or unmatched char (if dist == 0) */
     unsigned sx = 0;    /* running index in sym_buf */
-    unsigned code;      /* the code to send */
-    int extra;          /* number of extra bits to send */
 
     if (s->sym_next != 0) do {
-        dist = s->sym_buf[sx++] & 0xff;
-        dist += (unsigned)(s->sym_buf[sx++] & 0xff) << 8;
+        GET_TALLY_DIST(s->sym_buf, sx, dist);
         lc = s->sym_buf[sx++];
         if (dist == 0) {
             send_code(s, lc, ltree); /* send a literal byte */
             Tracecv(isgraph(lc), (stderr," '%c' ", lc));
         } else {
-            /* Here, lc is the match length - MIN_MATCH */
-            code = _length_code[lc];
-            send_code(s, code+LITERALS+1, ltree); /* send the length code */
-            extra = extra_lbits[code];
-            if (extra != 0) {
-                lc -= base_length[code];
-                send_bits(s, lc, extra);       /* send the extra length bits */
-            }
-            dist--; /* dist is now the match distance - 1 */
-            code = d_code(dist);
-            Assert (code < D_CODES, "bad d_code");
+            uInt length_val_all = _length_code_all[lc];
+            unsigned code = ((length_val_all >> USH_BITS) & 0xFFFF) + LITERALS + 1;
+            int extra = (int)((length_val_all >> BYTE_BITS) & 0xFF);
+            uInt extra_bits = length_val_all & 0xFF;
+            ulg tree_code = ltree[code].Code;
+            ush tree_len = ltree[code].Len;
+            ulg tmp_buf = tree_code | ((ulg)extra_bits << tree_len);
+            int tmp_len = (int)tree_len + extra;
+            dist--;
 
-            send_code(s, code, dtree);       /* send the distance code */
-            extra = extra_dbits[code];
-            if (extra != 0) {
-                dist -= (unsigned)base_dist[code];
-                send_bits(s, dist, extra);   /* send the extra distance bits */
-            }
-        } /* literal or match pair ? */
+            uInt dist_val_all = d_val(dist);
+            code = (dist_val_all >> (USH_BITS + BYTE_BITS)) & 0xFF;
+            extra = (int)((dist_val_all >> USH_BITS) & 0xFF);
+            extra_bits = dist - (dist_val_all & 0xFFFF);
+            tree_code = dtree[code].Code;
+            tree_len = dtree[code].Len;
+            tmp_buf |= ((tree_code | ((ulg)extra_bits << tree_len)) << tmp_len);
+            send_bits(s, tmp_buf, (tmp_len + tree_len + extra));
+        }
 
-        /* Check that the overlay between pending_buf and sym_buf is ok: */
         Assert(s->pending < s->lit_bufsize + sx, "pendingBuf overflow");
-
     } while (sx < s->sym_next);
 
     send_code(s, END_BLOCK, ltree);
@@ -1152,14 +1177,26 @@ local unsigned bi_reverse(code, len)
 local void bi_flush(s)
     deflate_state *s;
 {
-    if (s->bi_valid == 16) {
-        put_short(s, s->bi_buf);
+    if (s->bi_valid == ULG_BITS) {
+        put_long(s, s->bi_buf);
         s->bi_buf = 0;
         s->bi_valid = 0;
-    } else if (s->bi_valid >= 8) {
+        return;
+    }
+    if (s->bi_valid >= UINT_BITS) {
+        put_int(s, (uInt)s->bi_buf);
+        s->bi_buf >>= UINT_BITS;
+        s->bi_valid -= UINT_BITS;
+    }
+    if (s->bi_valid >= USH_BITS) {
+        put_short(s, (ush)s->bi_buf);
+        s->bi_buf >>= USH_BITS;
+        s->bi_valid -= USH_BITS;
+    }
+    if (s->bi_valid >= BYTE_BITS) {
         put_byte(s, (Byte)s->bi_buf);
-        s->bi_buf >>= 8;
-        s->bi_valid -= 8;
+        s->bi_buf >>= BYTE_BITS;
+        s->bi_valid -= BYTE_BITS;
     }
 }
 
@@ -1169,8 +1206,18 @@ local void bi_flush(s)
 local void bi_windup(s)
     deflate_state *s;
 {
-    if (s->bi_valid > 8) {
-        put_short(s, s->bi_buf);
+    if (s->bi_valid >= UINT_BITS) {
+        put_int(s, (uInt)s->bi_buf);
+        s->bi_buf >>= UINT_BITS;
+        s->bi_valid -= UINT_BITS;
+    }
+    if (s->bi_valid >= USH_BITS) {
+        put_short(s, (ush)s->bi_buf);
+        s->bi_buf >>= USH_BITS;
+        s->bi_valid -= USH_BITS;
+    }
+    if (s->bi_valid > BYTE_BITS) {
+        put_short(s, (ush)s->bi_buf);
     } else if (s->bi_valid > 0) {
         put_byte(s, (Byte)s->bi_buf);
     }

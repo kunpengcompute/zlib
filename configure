@@ -88,6 +88,7 @@ gcc=0
 warn=0
 debug=0
 sanitize=0
+sve=0
 old_cc="$CC"
 old_cflags="$CFLAGS"
 OBJC='$(OBJZ) $(OBJG)'
@@ -139,6 +140,7 @@ case "$1" in
     -w* | --warn) warn=1; shift ;;
     -d* | --debug) debug=1; shift ;;
     --sanitize) sanitize=1; shift ;;
+    --sve) sve=1; shift ;;
     *)
       echo "unknown option: $1" | tee -a configure.log
       echo "$0 --help for help" | tee -a configure.log
@@ -190,13 +192,26 @@ show $cc -c $test.c
 if test "$gcc" -eq 1 && ($cc -c $test.c) >> configure.log 2>&1; then
   echo ... using gcc >> configure.log
   CC="$cc"
-  CFLAGS="${CFLAGS--O3}"
-  SFLAGS="${CFLAGS--O3} -fPIC"
+  if test $sanitize -eq 1; then
+    CFLAGS="${CFLAGS} -O1 -fstack-protector-strong -Wl,-z,now -Wl,-z,noexecstack -fPIC -s"
+  else
+    CFLAGS="${CFLAGS} -O3 -D_FORTIFY_SOURCE=2 -fstack-protector-strong -Wl,-z,now -Wl,-z,noexecstack -fPIC -s"
+  fi
+  SFLAGS="${CFLAGS}"
   if test "$ARCHS"; then
     CFLAGS="${CFLAGS} ${ARCHS}"
     LDFLAGS="${LDFLAGS} ${ARCHS}"
   fi
-  if test $build64 -eq 1; then
+  if [ "`uname -i`" == "aarch64" ]; then
+    if test $sve -eq 1; then
+      CFLAGS="${CFLAGS} -DARM_SVE  -march=armv8-a+crc+sve -DINFLATE_CHUNK_SIMD_SVE -DINFLATE_CHUNK_READ_64LE"
+      SFLAGS="${SFLAGS} -DARM_SVE  -march=armv8-a+crc+sve -DINFLATE_CHUNK_SIMD_SVE -DINFLATE_CHUNK_READ_64LE"
+    else
+      DOT_FLAG=`sh check_cpu_feature_dot.sh`
+      CFLAGS="${CFLAGS} -DARM_NEON ${DOT_FLAG} -DINFLATE_CHUNK_SIMD_NEON -DINFLATE_CHUNK_READ_64LE"
+      SFLAGS="${SFLAGS} -DARM_NEON ${DOT_FLAG} -DINFLATE_CHUNK_SIMD_NEON -DINFLATE_CHUNK_READ_64LE"
+    fi
+  elif test $build64 -eq 1; then
     CFLAGS="${CFLAGS} -m64"
     SFLAGS="${SFLAGS} -m64"
   fi
@@ -208,7 +223,8 @@ if test "$gcc" -eq 1 && ($cc -c $test.c) >> configure.log 2>&1; then
     fi
   fi
   if test $sanitize -eq 1; then
-    CFLAGS="${CFLAGS} -fsanitize=address"
+    CFLAGS="${CFLAGS}  -DLOG_ENABLED -DDEBUG_WRPPER_MODULE -fsanitize=address -fno-omit-frame-pointer -fsanitize=leak -lasan"
+    SFLAGS="${SFLAGS}  -DLOG_ENABLED -DDEBUG_WRPPER_MODULE -fsanitize=address -fno-omit-frame-pointer -fsanitize=leak -lasan"
   fi
   if test $debug -eq 1; then
     CFLAGS="${CFLAGS} -DZLIB_DEBUG"
@@ -616,7 +632,8 @@ fi
 
 # if code coverage testing was requested, use older gcc if defined, e.g. "gcc-4.2" on Mac OS X
 if test $cover -eq 1; then
-  CFLAGS="${CFLAGS} -fprofile-arcs -ftest-coverage"
+  CFLAGS="${CFLAGS} -fprofile-arcs -ftest-coverage -DLOG_ENABLED -DDEBUG_WRPPER_MODULE"
+  SFLAGS="${SFLAGS} -fprofile-arcs -ftest-coverage -DLOG_ENABLED -DDEBUG_WRPPER_MODULE"
   if test -n "$GCC_CLASSIC"; then
     CC=$GCC_CLASSIC
   fi

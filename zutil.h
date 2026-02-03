@@ -271,4 +271,28 @@ extern z_const char * const z_errmsg[10]; /* indexed by 2-zlib_error */
 #define ZSWAP32(q) ((((q) >> 24) & 0xff) + (((q) >> 8) & 0xff00) + \
                     (((q) & 0xff00) << 8) + (((q) & 0xff) << 24))
 
+#if defined(_MSC_VER)
+#  define ALIGNED_(x) __declspec(align(x))
+#ifndef likely
+#define likely(x)       (x)
+#endif
+#ifndef unlikely
+#define unlikely(x)     (x)
+#endif
+#else
+#  if defined(__GNUC__)
+#    define ALIGNED_(x) __attribute__ ((aligned(x)))
+#  endif
+#ifndef likely
+#define likely(x)       __builtin_expect((x),1)
+#endif
+#ifndef unlikely
+#define unlikely(x)     __builtin_expect((x),0)
+#endif
+#define BYTE_BITS 8
+#define USH_BITS 16
+#define UINT_BITS 32
+#define ULG_BITS 64
+
+#endif
 #endif /* ZUTIL_H */
