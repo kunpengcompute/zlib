@@ -1,5 +1,9 @@
 # zlib v1.2.12优化补丁仓介绍
 
+简体中文|[English](./README_EN.md)
+
+本文档介绍以开源zlib `v1.2.12` tag为基线提供的优化补丁，通过ARM NEON/SVE、CRC指令、宽字读写、Huffman快速表和压缩匹配算法调整，降低压缩、解压热路径的指令与内存访问开销。适用于在鲲鹏平台构建和部署zlib的用户。
+
 ## 项目介绍
 
 zlib是通用的DEFLATE压缩库，提供zlib、gzip和raw DEFLATE数据格式支持。本交付件以开源zlib `v1.2.12` tag为基线，提供单独优化补丁文件。该优化主要面向Linux AArch64平台，尤其是鲲鹏处理器。它保持了开源zlib对外API、ABI主版本和压缩数据格式兼容，通过ARM NEON/SVE、CRC指令、宽字读写、Huffman快速表和压缩匹配算法调整，降低压缩、解压热路径的指令与内存访问开销。
